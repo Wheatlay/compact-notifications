@@ -37,10 +37,18 @@ cards with a round avatar, the sender in bold and up to a few lines of text, sli
 * **Reply box**: click it and type, then press the app's send button (or Enter). The text goes into the
   original reply box together with the button press, so the app receives it as usual.
 * **Avatars**: the notification's image (local files and images from Store apps), or a thumbnail of its
-  large picture (e.g. a screenshot); otherwise the app's registered icon (e.g. Firefox), and the first
-  letter of the app as the last resort. Web images aren't downloaded.
+  large picture (e.g. a screenshot); otherwise the app's registered icon (e.g. Firefox) or the icon
+  the Start menu shows for it (e.g. Claude, PowerShell), drawn whole; the first letter of the app as the last
+  resort. Web images aren't downloaded.
 * **Priority notifications** (reminders, alarms, incoming calls) get a colored outline and stay until handled;
   the card limit never pushes them out.
+* **Stacks**: when messages keep coming from one app (a busy group chat), each new one takes the card's
+  place and the older card folds behind it, so the screen doesn't fill up. The card shows the newest message, a
+  small *+3* in its corner for the ones before it and the edges of the cards behind it. Different apps stack
+  separately.
+* **After the screen was off**: Windows shows what you missed one notification after another, each
+  for several seconds. Here they are kept back while the screen is off and all show together when it comes back on,
+  stacked by app, with one sound.
 * **Chat formatting**: \*\*bold\*\*, \*italic\*, \_\_underline\_\_, \~\~strike\~\~ and \`code\` left in the text by
   chat apps are shown formatted (can be turned off).
 * **Sound** plays when the card shows, not when Windows gets to the notification's banner later, so a few
@@ -53,8 +61,10 @@ cards with a round avatar, the sender in bold and up to a few lines of text, sli
   and text colors, distance from the screen edge.
 * **Avatars**: on or off, circle, rounded square or square, the app's name before the sender.
 * **Animation**: on or off, playful or plain, speed, how many cards show at once.
-* **Position**: monitor and corner.
-* **Sound**: when the card shows, as Windows plays it, or none; your own sound file.
+* **Position**: monitor and corner, or the top or bottom middle of the screen.
+* **Stacking**: notifications from the same app (or any app) that come in a row stack into one card.
+* **Sound**: when the card shows, as Windows plays it, or none; your own sound file; quieter repeats from the same
+  app (notification cooldown).
 * **Per-app rules**: for a single app (by the name shown on its notifications), hide the buttons, the reply
   box or the avatar, or don't show cards for it at all; its notifications still go to the notification center.
 
@@ -161,7 +171,24 @@ banners back.
     - topRight: Top right
     - bottomLeft: Bottom left
     - topLeft: Top left
+    - topCenter: Top middle
+    - bottomCenter: Bottom middle
   $name: Position
+- stacking:
+  - mode: app
+    $name: Stack notifications
+    $options:
+    - app: From the same app
+    - all: From any app
+    - off: Don't stack
+    $description: A notification that comes soon after another one takes that card's place, and the older card folds behind it. The card shows the newest message and how many came in a row (+3); the older ones stay in the notification center. Reminders, alarms, calls and cards with a code never fold.
+  - window: 10
+    $name: Stack within (seconds)
+    $description: Only stack a notification that comes this soon after the card on top of the stack. From 1 to 60.
+  - screenOff: true
+    $name: Show missed notifications together
+    $description: Notifications that come while the screen is off wait, and all show at once when it comes back on (stacked as set above, with one sound). When off, each gets its card as it comes, seen or not, and Windows shows them one after another later.
+  $name: Stacking
 - behavior:
   - showActions: true
     $name: Show buttons and reply boxes
@@ -196,6 +223,9 @@ banners back.
   - file: ""
     $name: Sound file
     $description: Full path to a .wav file played instead of the Windows sound, e.g. C:\Users\Me\ding.wav. Empty uses the sound from the Windows sound scheme. Only with "When the card shows".
+  - cooldown: true
+    $name: Quieter repeats (notification cooldown)
+    $description: Like Android's notification cooldown. The first notification from an app plays at full volume; more from the same app within a minute play at half, then a quarter, then silently, until the app has been quiet for a minute. Reminders, alarms and calls are never quieted. Only with "When the card shows".
   $name: Sound
 - appRules:
   - - app: ""
@@ -232,6 +262,8 @@ banners back.
 #include <windhawk_utils.h>
 
 #include <climits>
+#include <cmath>
+#include <cstring>
 #include <wchar.h>
 
 #include <algorithm>
@@ -476,10 +508,12 @@ struct ToastInfo {
     // App, title and text (plus a counter for identical toasts). UIA runtime ids change while the banner lives.
     std::wstring id;
     long long arrival = 0;  // a stored toast's ArrivalTime (its row in the database), 0 for one read from the banner
+    long long dbId = 0;     // and its [Id]: unique, while two toasts can arrive at the same time
     std::wstring app;
     std::wstring title;
     std::wstring text;
     std::wstring image;  // local file of the avatar (appLogoOverride), empty if none
+    bool imageIsIcon = false;  // the app's own icon (see SetAppIcon): drawn whole, not cropped like a photo
     std::vector<std::wstring> buttons;
     bool hasInput = false;
     std::wstring placeholder;
@@ -490,6 +524,7 @@ struct ToastInfo {
     bool silent = false;    // <audio silent="true"/>
     std::wstring sound;     // sound alias from <audio src="ms-winsoundevent:...">, empty for the default
     bool appSound = false;  // <audio src> is the app's own file: Windows plays it (it isn't under %WINDIR%\Media)
+    bool late = false;      // it came while the screen was off and shows with the others when it is back on
 };
 
 // The <audio> element of a toast: silent, a Windows sound event or the app's own file.
@@ -846,6 +881,19 @@ std::vector<std::pair<std::string, std::string>> Elements(const std::string& xml
 
 // The app's name as the banner shows it: what Start shows for the AppUserModelID, else the name the app registered
 // for its notifications (HKCU\Software\Classes\AppUserModelId\<id>, e.g. Firefox's per-install id).
+// The app's own icon when a toast brings no image: the one it registered for its notifications, else the one the
+// Start menu shows (packaged apps like Claude, apps known by their shortcut like PowerShell). That one isn't a file:
+// LoadBitmap asks the shell for it on the card thread. Without either the card shows the app's first letter.
+constexpr wchar_t kShellAppIcon[] = L"shell:AppsFolder\\";
+
+void SetAppIcon(ToastInfo& info) {
+    info.image = AppIcon(info.app);
+    if (info.image.empty() && !info.aumid.empty()) {
+        info.image = kShellAppIcon + info.aumid;
+    }
+    info.imageIsIcon = !info.image.empty();
+}
+
 std::wstring AppName(const std::wstring& aumid) {
     std::wstring name;
     IShellItem* item = nullptr;
@@ -923,8 +971,123 @@ void ReadAudio(const std::string& payload, const std::wstring& aumid, ToastInfo&
     }
 }
 
-bool PlayCardSound(const ToastInfo& info, const std::wstring& file) {
+// The .wav behind a sound in the Windows sound scheme (what PlaySound plays for the alias), empty for "(None)".
+std::wstring SchemeSoundFile(const std::wstring& alias) {
+    std::wstring key = L"AppEvents\\Schemes\\Apps\\.Default\\" + alias + L"\\.Current";
+    WCHAR value[MAX_PATH] = L"";
+    DWORD size = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, key.c_str(), nullptr, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+                     nullptr, value, &size) != ERROR_SUCCESS || !value[0]) {
+        return L"";
+    }
+    WCHAR expanded[MAX_PATH] = L"";
+    DWORD n = ExpandEnvironmentStringsW(value, expanded, ARRAYSIZE(expanded));
+    std::wstring path = n && n <= ARRAYSIZE(expanded) ? expanded : value;
+    if (path.find(L'\\') == std::wstring::npos) {  // a bare name is in %WINDIR%\Media
+        WCHAR dir[MAX_PATH];
+        UINT len = GetWindowsDirectoryW(dir, ARRAYSIZE(dir));
+        path = std::wstring(dir, len < ARRAYSIZE(dir) ? len : 0) + L"\\Media\\" + path;
+    }
+    return path;
+}
+
+// Scales a PCM (8, 16, 24 or 32 bit) or float .wav in memory. False for anything else.
+bool ScaleWav(std::vector<BYTE>& wav, float volume) {
+    if (wav.size() < 12 || memcmp(wav.data(), "RIFF", 4) != 0 || memcmp(wav.data() + 8, "WAVE", 4) != 0) {
+        return false;
+    }
+    WORD format = 0, bits = 0;
+    size_t data = 0, dataSize = 0;
+    for (size_t pos = 12; pos + 8 <= wav.size();) {
+        DWORD size;
+        memcpy(&size, wav.data() + pos + 4, 4);
+        size_t body = pos + 8;
+        size_t length = std::min<size_t>(size, wav.size() - body);
+        if (memcmp(wav.data() + pos, "fmt ", 4) == 0 && length >= 16) {
+            memcpy(&format, wav.data() + body, 2);
+            memcpy(&bits, wav.data() + body + 14, 2);
+            if (format == 0xFFFE && length >= 26) {  // WAVE_FORMAT_EXTENSIBLE: the tag starts the SubFormat GUID
+                memcpy(&format, wav.data() + body + 24, 2);
+            }
+        } else if (memcmp(wav.data() + pos, "data", 4) == 0) {
+            data = body;
+            dataSize = length;
+        }
+        pos = body + length + (length & 1);
+    }
+    if (!data || !bits || bits % 8) {
+        return false;
+    }
+    BYTE* p = wav.data() + data;
+    size_t step = bits / 8, count = dataSize / step;
+    for (size_t i = 0; i < count; i++, p += step) {
+        if (format == 3 && bits == 32) {
+            float s;
+            memcpy(&s, p, 4);
+            s *= volume;
+            memcpy(p, &s, 4);
+        } else if (format != 1) {
+            return false;
+        } else if (bits == 8) {
+            *p = (BYTE)std::lround(128 + (*p - 128) * volume);
+        } else if (bits == 16) {
+            short s;
+            memcpy(&s, p, 2);
+            s = (short)std::lround(s * volume);
+            memcpy(p, &s, 2);
+        } else if (bits == 24) {
+            int s = (int)((UINT32)p[0] << 8 | (UINT32)p[1] << 16 | (UINT32)p[2] << 24) >> 8;
+            s = (int)std::lround(s * volume);
+            p[0] = (BYTE)s, p[1] = (BYTE)(s >> 8), p[2] = (BYTE)(s >> 16);
+        } else if (bits == 32) {
+            int s;
+            memcpy(&s, p, 4);
+            s = (int)std::lround(s * (double)volume);
+            memcpy(p, &s, 4);
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+// PlaySound has no volume: a softer sound is a scaled copy of the .wav, played from memory. The copy must live while
+// it plays, so the last one is stopped before its buffer is replaced (a new sound stops it anyway). Card thread only.
+std::vector<BYTE> g_softSound;
+
+bool PlaySoftly(const std::wstring& path, float volume, DWORD flags) {
+    if (path.empty()) {
+        return false;
+    }
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    std::vector<BYTE> wav;
+    LARGE_INTEGER size{};
+    DWORD read = 0;
+    if (GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart < 8 * 1024 * 1024) {
+        wav.resize((size_t)size.QuadPart);
+        if (!ReadFile(file, wav.data(), (DWORD)wav.size(), &read, nullptr) || read != wav.size()) {
+            wav.clear();
+        }
+    }
+    CloseHandle(file);
+    if (wav.empty() || !ScaleWav(wav, volume)) {
+        return false;
+    }
+    PlaySoundW(nullptr, nullptr, 0);
+    g_softSound.swap(wav);
+    return PlaySoundW((LPCWSTR)g_softSound.data(), nullptr, flags | SND_MEMORY);
+}
+
+// volume: 1 as Windows plays it, less from the notification cooldown (0 plays nothing).
+bool PlayCardSound(const ToastInfo& info, const std::wstring& file, float volume = 1) {
     if (info.silent || info.appSound || info.sound.find(L"Looping") != std::wstring::npos) {
+        return false;
+    }
+    if (volume <= 0) {
+        Log(L"Card sound skipped (cooldown)");
         return false;
     }
     const std::wstring settings = L"Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings";
@@ -932,7 +1095,7 @@ bool PlayCardSound(const ToastInfo& info, const std::wstring& file) {
         (!info.aumid.empty() && !UserDword(settings + L"\\" + info.aumid, L"SoundFile", 1))) {
         return false;
     }
-    if (info.arrival) {
+    if (info.arrival && !info.late) {  // late ones are old by design: the batch still gets its one sound
         FILETIME ft;
         GetSystemTimeAsFileTime(&ft);
         long long now = ((long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
@@ -942,6 +1105,19 @@ bool PlayCardSound(const ToastInfo& info, const std::wstring& file) {
     }
     // On the system sounds volume, without blocking the card thread, and nothing when the sound is missing.
     constexpr DWORD kFlags = SND_ASYNC | SND_NODEFAULT | SND_SYSTEM;
+    if (volume < 1) {
+        // The same sound, softer: the own file, else the scheme's sound for the toast, else the default one. One that
+        // can't be made softer (an unusual format) plays as it is.
+        std::wstring alias = info.sound.empty() ? L"Notification.Default" : info.sound;
+        std::wstring scheme = SchemeSoundFile(alias);
+        if (scheme.empty() && alias != L"Notification.Default") {
+            scheme = SchemeSoundFile(L"Notification.Default");
+        }
+        if ((!file.empty() && PlaySoftly(file, volume, kFlags)) || PlaySoftly(scheme, volume, kFlags)) {
+            Log(L"Card sound played at %d%%", (int)(volume * 100 + 0.5f));
+            return true;
+        }
+    }
     // Own file from the settings; a missing or broken file falls back to the sound from the Windows sound scheme.
     if (!file.empty() && PlaySoundW(file.c_str(), nullptr, kFlags | SND_FILENAME)) {
         Log(L"Card sound played (own file)");
@@ -988,7 +1164,7 @@ ToastInfo ToastFromPayload(const std::string& payload, const std::wstring& aumid
     info.app = AppName(aumid);
     info.image = AvatarFromPayload(payload, aumid);
     if (info.image.empty()) {
-        info.image = AppIcon(info.app);
+        SetAppIcon(info);
     }
     return info;
 }
@@ -1001,35 +1177,52 @@ std::string Column(sqlite3_stmt* stmt, int index) {
 
 // Toasts that arrived after lastArrival (ArrivalTime, a FILETIME). Not [Order]: it is the row id, and when an app
 // removes its newest toasts (Discord does once a message is read) the next ones get the same numbers again.
-// The first call (lastArrival -1) only finds the newest one: older toasts came before the mod.
-std::vector<ToastInfo> NewStoredToasts(long long& lastArrival) {
+// Two toasts can arrive at the very same time (two apps at once), and the second can be written a moment after the
+// first was read: so toasts at lastArrival are read again, and seenAtLast holds the [Id]s already read there.
+// The first call (lastArrival -1) only finds where to start: older toasts came before the mod.
+std::vector<ToastInfo> NewStoredToasts(long long& lastArrival, std::vector<long long>& seenAtLast) {
     std::vector<ToastInfo> result;
     bool first = lastArrival < 0;
-    bool read = false;  // a row came back: only then the first call sets where reading starts
-    std::string sql = first ? "SELECT MAX(ArrivalTime) FROM Notification"
-                            : "SELECT n.ArrivalTime, n.Payload, h.PrimaryId FROM Notification n JOIN NotificationHandler h "
-                              "ON h.RecordId = n.HandlerId WHERE n.Type = 'toast' AND n.ArrivalTime > " +
-                                  std::to_string(lastArrival) + " ORDER BY n.ArrivalTime";
+    bool read = false;  // the read went through: only then the first call sets where reading starts
+    long long from = lastArrival;
+    std::string sql = first ? "SELECT ArrivalTime, Id FROM Notification WHERE ArrivalTime = "
+                              "(SELECT MAX(ArrivalTime) FROM Notification)"
+                            : "SELECT n.ArrivalTime, n.Id, n.Payload, h.PrimaryId FROM Notification n JOIN "
+                              "NotificationHandler h ON h.RecordId = n.HandlerId WHERE n.Type = 'toast' AND "
+                              "n.ArrivalTime >= " + std::to_string(from) + " ORDER BY n.ArrivalTime, n.Id";
     if (sqlite3_stmt* stmt = Prepare(sql)) {
-        while (g_sqlite.step(stmt) == SQLITE_ROW) {
+        int rc;
+        while ((rc = g_sqlite.step(stmt)) == SQLITE_ROW) {
             read = true;
             long long arrival = atoll(Column(stmt, 0).c_str());
-            lastArrival = std::max(lastArrival, arrival);
-            if (first) {
-                break;
+            long long dbId = atoll(Column(stmt, 1).c_str());
+            if (arrival == from && std::find(seenAtLast.begin(), seenAtLast.end(), dbId) != seenAtLast.end()) {
+                continue;  // read before
             }
-            std::wstring aumid = FromUtf8(Column(stmt, 2));
+            if (arrival > lastArrival) {
+                lastArrival = arrival;
+                seenAtLast.clear();
+            }
+            if (arrival == lastArrival) {
+                seenAtLast.push_back(dbId);
+            }
+            if (first) {
+                continue;
+            }
+            std::wstring aumid = FromUtf8(Column(stmt, 3));
             if (!BannerAllowed(aumid)) {
                 continue;
             }
-            ToastInfo info = ToastFromPayload(Column(stmt, 1), aumid);
+            ToastInfo info = ToastFromPayload(Column(stmt, 2), aumid);
             if (info.title.empty() && info.text.empty()) {
                 continue;
             }
-            info.id = L"stored#" + std::to_wstring(arrival);
+            info.id = L"stored#" + std::to_wstring(arrival) + L"." + std::to_wstring(dbId);
             info.arrival = arrival;
+            info.dbId = dbId;
             result.push_back(info);
         }
+        read = read || (first && rc == SQLITE_DONE);  // an empty database: every toast from now on is new
         g_sqlite.finalize(stmt);
     }
     // A failed first read (database busy or missing) tries again next time; starting from 0 would make a card of
@@ -1040,25 +1233,33 @@ std::vector<ToastInfo> NewStoredToasts(long long& lastArrival) {
     return result;
 }
 
-// Which of the stored toasts (by ArrivalTime) the apps took back: an app removes its toast once handled in the app
+// Which of the stored toasts the apps took back: an app removes its toast once handled in the app
 // (an answered call). One query for all of them; nothing counts as gone when the database can't be read.
-std::vector<long long> StoredToastsGone(const std::vector<long long>& arrivals) {
-    if (arrivals.empty()) {
+// A toast counts as there while a row has both its [Id] and its ArrivalTime: two toasts can share a time, and an
+// [Id] might come back on a later toast. Takes and returns [Id]s.
+std::vector<long long> StoredToastsGone(const std::vector<std::pair<long long, long long>>& toasts) {
+    if (toasts.empty()) {
         return {};
     }
-    std::string sql = "SELECT ArrivalTime FROM Notification WHERE ArrivalTime IN (";
-    for (size_t i = 0; i < arrivals.size(); i++) {
-        sql += (i ? "," : "") + std::to_string(arrivals[i]);
+    std::string sql = "SELECT Id, ArrivalTime FROM Notification WHERE Id IN (";
+    for (size_t i = 0; i < toasts.size(); i++) {
+        sql += (i ? "," : "") + std::to_string(toasts[i].first);
     }
     sql += ")";
     sqlite3_stmt* stmt = Prepare(sql);
     if (!stmt) {
         return {};
     }
-    std::vector<long long> gone = arrivals;
+    std::vector<long long> gone;
+    for (auto& [dbId, arrival] : toasts) {
+        gone.push_back(dbId);
+    }
     int rc;
     while ((rc = g_sqlite.step(stmt)) == SQLITE_ROW) {
-        std::erase(gone, atoll(Column(stmt, 0).c_str()));
+        std::pair<long long, long long> row{atoll(Column(stmt, 0).c_str()), atoll(Column(stmt, 1).c_str())};
+        if (std::find(toasts.begin(), toasts.end(), row) != toasts.end()) {
+            std::erase(gone, row.first);
+        }
     }
     g_sqlite.finalize(stmt);
     return rc == SQLITE_DONE ? gone : std::vector<long long>();  // a read cut short (busy) proves nothing
@@ -1108,6 +1309,14 @@ std::atomic<HWND> g_window{nullptr};  // created by the card thread, posted to b
 // Cards don't run out under the mouse (the banner's own timer doesn't see the mouse on a card): until this tick
 // (GetTickCount64), set by the card thread, the worker keeps every card. Max while hovering, a short grace after.
 std::atomic<ULONGLONG> g_holdUntil{0};
+// While the screen is off, toasts are kept back instead of getting cards nobody sees. When it comes back on they
+// all show together (stacked by app, one sound) a moment later, once the monitor has lit up, and stay a little longer
+// than usual. Windows then still plays its own queue on the hidden banner, one toast after another: those are matched
+// to the cards already shown, for up to kLateMatchMs.
+std::atomic<bool> g_screenOff{false};  // set by the card thread: the screen is off and the setting is on
+bool g_displayOff = false;             // card thread: the screen is off (WM_POWERBROADCAST)
+constexpr ULONGLONG kWakeDelayMs = 1500, kWakeExtraMs = 5000, kLateMatchMs = 30 * 60 * 1000;
+constexpr GUID kDisplayState = {0x6fe69556, 0x704a, 0x47a0, {0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47}};
 constexpr ULONGLONG kHoverGraceMs = 2000;
 std::atomic<DWORD> g_shellPid{0};  // ShellExperienceHost, whose window events wake the worker
 HWINEVENTHOOK g_eventHook = nullptr;  // owned by the card thread
@@ -1446,11 +1655,17 @@ DWORD WINAPI WorkerThread(LPVOID) {
         struct Pending {
             ToastInfo info;
             ULONGLONG until;
+            bool held = false;  // it came with the screen off: no card until the screen is back on
         };
         std::vector<Pending> pending;
+        bool wasOff = false;
+        ULONGLONG releaseAt = 0;  // when the held toasts show, shortly after the screen came on
+        // Cards are up (or about to be): with the screen off nothing shows, so the worker idles.
+        auto active = [&] { return !pending.empty() && !g_screenOff; };
         std::vector<std::pair<ToastInfo, ULONGLONG>> expired;  // card gone, banner not seen yet (and when)
         long long lastArrival = -1;
-        NewStoredToasts(lastArrival);
+        std::vector<long long> seenAtLast;  // [Id]s already read at lastArrival (see NewStoredToasts)
+        NewStoredToasts(lastArrival, seenAtLast);
         ULONGLONG lastDbRead = GetTickCount64();
         auto cardMs = [] {
             UINT seconds = 5;
@@ -1601,7 +1816,7 @@ DWORD WINAPI WorkerThread(LPVOID) {
         DWORD waitCount = dbChange != INVALID_HANDLE_VALUE ? 3 : 2;
         DWORD woke;
         while ((woke = WaitForMultipleObjects(waitCount, waits, FALSE,
-                                              busy || !pending.empty() ? kBannerMs : kIdleMs)) != WAIT_OBJECT_0) {
+                                              busy || active() ? kBannerMs : kIdleMs)) != WAIT_OBJECT_0) {
             if (woke == WAIT_OBJECT_0 + 2) {
                 FindNextChangeNotification(dbChange);
             }
@@ -1641,11 +1856,9 @@ DWORD WINAPI WorkerThread(LPVOID) {
                     } else {
                         InvokeElement(onBanner->element);
                     }
-                    continue;
-                }
-                // Not on the banner (still queued, or the banner already let it go): through the notification
-                // center. × only closes the card, the toast stays there (as for banner toasts).
-                if (command.action != Action::Dismiss) {
+                } else if (command.action != Action::Dismiss) {
+                    // Not on the banner (still queued, or the banner already let it go): through the notification
+                    // center. × only closes the card, the toast stays there (as for banner toasts).
                     centerCommand(command.info, command);
                 }
                 auto waiting = std::find_if(pending.begin(), pending.end(),
@@ -1662,31 +1875,51 @@ DWORD WINAPI WorkerThread(LPVOID) {
             // worker (a banner showing, the folder changing) or every kIdleMs.
             ULONGLONG now = GetTickCount64();
             std::vector<ToastInfo> stored;
-            if (woke != WAIT_TIMEOUT || busy || !pending.empty() || now - lastDbRead >= kIdleMs) {
-                stored = NewStoredToasts(lastArrival);
+            if (woke != WAIT_TIMEOUT || busy || active() || now - lastDbRead >= kIdleMs) {
+                stored = NewStoredToasts(lastArrival, seenAtLast);
                 lastDbRead = now;
             }
             for (auto& info : stored) {
                 bool shown = std::any_of(known.begin(), known.end(),
                                          [&](const Known& k) { return SameToast(info, k.info.title, k.info.text); });
+                bool off = g_screenOff;
                 Log(L"Stored toast %s: %s (%zu chars)%s", info.app.c_str(), info.title.c_str(), info.text.size(),
-                    shown ? L" (already on the banner)" : L"");
+                    shown ? L" (already on the banner)" : off ? L" (screen off: kept back)" : L"");
                 if (!shown) {
-                    pending.push_back({info, now + cardMs()});
+                    pending.push_back({info, off ? 0 : now + cardMs(), off});
                 }
             }
-            std::vector<long long> arrivals;
+            bool off = g_screenOff;
+            if (off) {
+                wasOff = true;
+            } else if (wasOff) {
+                wasOff = false;
+                releaseAt = now + kWakeDelayMs;
+            }
+            bool showHeld = !off && now >= releaseAt;
+            int released = 0;
+            std::vector<std::pair<long long, long long>> storedIds;
             for (auto& p : pending) {
-                if (p.info.arrival) {
-                    arrivals.push_back(p.info.arrival);
+                if (p.info.dbId) {
+                    storedIds.push_back({p.info.dbId, p.info.arrival});
                 }
             }
-            std::vector<long long> taken = StoredToastsGone(arrivals);
+            std::vector<long long> taken = StoredToastsGone(storedIds);
             for (auto it = pending.begin(); it != pending.end();) {
                 // The app took its toast back (a call answered or declined in the app, a message read): no card.
-                if (it->info.arrival && std::find(taken.begin(), taken.end(), it->info.arrival) != taken.end()) {
+                if (it->info.dbId && std::find(taken.begin(), taken.end(), it->info.dbId) != taken.end()) {
                     Log(L"Stored toast removed by the app: %s", it->info.title.c_str());
                     it = pending.erase(it);
+                    continue;
+                }
+                if (it->held) {
+                    if (showHeld) {
+                        it->held = false;
+                        it->info.late = true;
+                        it->until = now + cardMs() + kWakeExtraMs;
+                        released++;
+                    }
+                    ++it;
                     continue;
                 }
                 // Priority toasts (reminders, calls) wait for the banner, which keeps them until handled.
@@ -1697,7 +1930,13 @@ DWORD WINAPI WorkerThread(LPVOID) {
                 expired.push_back({it->info, now});
                 it = pending.erase(it);
             }
-            std::erase_if(expired, [&](const auto& e) { return now - e.second > 2 * 60 * 1000; });
+            if (released) {
+                Log(L"Screen back on: %d kept toasts shown together", released);
+            }
+            // Windows plays a long queue for minutes after the screen came on.
+            std::erase_if(expired, [&](const auto& e) {
+                return now - e.second > (e.first.late ? kLateMatchMs : 2 * 60 * 1000);
+            });
 
             std::vector<Known> current;
             HWND banner = FindVisibleBanner();
@@ -1746,16 +1985,25 @@ DWORD WINAPI WorkerThread(LPVOID) {
                             // A stored toast reaching the banner: the card it already has goes on (or, if that card
                             // is gone, none comes back).
                             std::wstring image;
+                            bool imageIsIcon = false;
                             auto waiting = std::find_if(pending.begin(), pending.end(), [&](const Pending& p) {
                                 return SameToast(p.info, title, text);
                             });
                             auto gone = std::find_if(expired.begin(), expired.end(), [&](const auto& e) {
                                 return SameToast(e.first, title, text);
                             });
-                            if (waiting != pending.end()) {
+                            if (waiting != pending.end() && waiting->held) {
+                                // The banner shows it with the screen off: no card now, it waits with the others.
                                 info.id = waiting->info.id;
                                 info.arrival = waiting->info.arrival;
+                                info.dbId = waiting->info.dbId;
+                                hidden = true;
+                            } else if (waiting != pending.end()) {
+                                info.id = waiting->info.id;
+                                info.arrival = waiting->info.arrival;
+                                info.dbId = waiting->info.dbId;
                                 image = waiting->info.image;
+                                imageIsIcon = waiting->info.imageIsIcon;
                                 info.aumid = waiting->info.aumid;
                                 info.silent = waiting->info.silent;
                                 info.sound = waiting->info.sound;
@@ -1765,6 +2013,7 @@ DWORD WINAPI WorkerThread(LPVOID) {
                             } else if (gone != expired.end()) {
                                 info.id = gone->first.id;
                                 info.arrival = gone->first.arrival;
+                                info.dbId = gone->first.dbId;
                                 hidden = true;
                                 expired.erase(gone);
                             }
@@ -1776,8 +2025,9 @@ DWORD WINAPI WorkerThread(LPVOID) {
                                 until = old->until;
                             } else {
                                 info.image = !image.empty() ? image : FindAvatar(info.title, info.text, &info);
+                                info.imageIsIcon = !image.empty() && imageIsIcon;
                                 if (info.image.empty()) {
-                                    info.image = AppIcon(info.app);
+                                    SetAppIcon(info);  // FindAvatar gave the app's id if it found the toast
                                 }
                                 BSTR automationId = nullptr;
                                 element->get_CurrentAutomationId(&automationId);
@@ -1836,7 +2086,9 @@ DWORD WINAPI WorkerThread(LPVOID) {
                 }
             }
             for (auto& p : pending) {
-                infos.push_back(p.info);
+                if (!p.held) {
+                    infos.push_back(p.info);
+                }
             }
             bool changed = infos.size() != lastSent.size() ||
                            !std::equal(infos.begin(), infos.end(), lastSent.begin(),
@@ -1875,6 +2127,14 @@ constexpr float kFieldHeight = 28, kRowGap = 8, kFieldRadius = 7, kButtonGap = 6
 constexpr DWORD kInMs = 280, kOutMs = 400;
 // Playful style: pop in from the corner, shrink away, glide to a new place, bounce a pressed button.
 constexpr DWORD kPopInMs = 380, kPopOutMs = 260, kShiftMs = 420, kPressMs = 380;
+// Stacks: the edges of the cards folded behind a stack's top card peek out this far on the side away from the screen
+// edge, each one narrower on both sides; at most two. The count ("+3") is small text in the top right corner.
+constexpr float kPeek = 6, kPeekInset = 10;
+constexpr int kMaxPeeks = 2;
+constexpr float kBadgeGap = 8, kBadgeFontSize = 11;
+// A card that went because the app replaced its toast (Discord does for messages sent in a row) still takes the next
+// card onto its stack for this long.
+constexpr ULONGLONG kVanishedMs = 1500;
 
 // Mod settings (WindhawkModSettings). Sizes are in CSS pixels; "size" scales all of them.
 enum class ThemeChoice { Auto, Dark, Light };
@@ -1905,6 +2165,9 @@ struct Settings {
     int maxCards = 5;
     bool cursorMonitor = true;
     bool top = false, left = false;  // corner
+    bool center = false;             // top or bottom middle of the screen (left is false then)
+    int stackMode = 1;               // 0 off, 1 same app, 2 any app
+    ULONGLONG stackWindowMs = 10000;  // a new card stacks onto one shown at most this long before
     bool showActions = true;
     bool highlightPriority = true;
     bool copyCodes = true;
@@ -1912,6 +2175,8 @@ struct Settings {
     bool markdown = true;
     int soundMode = 0;  // 0 when the card shows, 1 as Windows plays it, 2 none
     std::wstring soundFile;
+    bool holdScreenOff = true;  // toasts that come with the screen off wait for it (see g_screenOff)
+    bool soundCooldown = true;  // quieter repeats from the same app (see CooldownVolume)
     UINT32 priorityColor = 0xF0A020;  // reminders, alarms, calls
     std::vector<AppRule> rules;
 } g_settings;
@@ -1961,6 +2226,12 @@ void LoadSettings() {
     std::wstring corner = StringSetting(L"position.corner");
     s.top = corner.rfind(L"top", 0) == 0;
     s.left = corner.find(L"Left") != std::wstring::npos;
+    s.center = corner.find(L"Center") != std::wstring::npos;
+    std::wstring stackMode = StringSetting(L"stacking.mode");
+    s.stackMode = stackMode == L"off" ? 0 : stackMode == L"all" ? 2 : 1;
+    if (int window = Wh_GetIntSetting(L"stacking.window")) {
+        s.stackWindowMs = std::clamp(window, 1, 60) * 1000ULL;
+    }
     s.showActions = Wh_GetIntSetting(L"behavior.showActions") != 0;
     s.highlightPriority = Wh_GetIntSetting(L"behavior.highlightPriority") != 0;
     s.copyCodes = Wh_GetIntSetting(L"behavior.copyCodes") != 0;
@@ -1969,6 +2240,8 @@ void LoadSettings() {
     std::wstring soundMode = StringSetting(L"sound.mode");
     s.soundMode = soundMode == L"windows" ? 1 : soundMode == L"off" ? 2 : 0;
     g_soundMode = s.soundMode;
+    s.holdScreenOff = Wh_GetIntSetting(L"stacking.screenOff") != 0;
+    s.soundCooldown = Wh_GetIntSetting(L"sound.cooldown") != 0;
     s.soundFile = StringSetting(L"sound.file");
     if (s.soundFile.size() >= 2 && s.soundFile.front() == L'"' && s.soundFile.back() == L'"') {
         s.soundFile = s.soundFile.substr(1, s.soundFile.size() - 2);  // "Copy as path" adds quotes
@@ -2028,10 +2301,11 @@ void LoadSettings() {
     if (g_explorer) {  // only the shell's Explorer draws cards; the other process needs no list
         LoadMutedForever();
     }
-    Log(L"Settings: theme %d, size %d%%, %d lines, width %d, %s monitor, corner %s%s, actions %d, priority %d #%06X, "
-        L"%d rules",
+    Log(L"Settings: theme %d, size %d%%, %d lines, width %d, %s monitor, corner %s%s, stack %d within %llu s, "
+        L"actions %d, priority %d #%06X, %d rules",
         (int)s.theme, (int)(s.zoom * 100 + 0.5f), (int)s.maxLines, (int)s.width,
-        s.cursorMonitor ? L"cursor" : L"primary", s.top ? L"top" : L"bottom", s.left ? L"Left" : L"Right",
+        s.cursorMonitor ? L"cursor" : L"primary", s.top ? L"top" : L"bottom",
+        s.center ? L"Center" : s.left ? L"Left" : L"Right", s.stackMode, s.stackWindowMs / 1000,
         s.showActions, s.highlightPriority, s.priorityColor, (int)s.rules.size());
 }
 
@@ -2176,7 +2450,22 @@ struct Card {
     bool muteOpen = false;  // the moon button's list of times covers the card
     ULONGLONG mutedAt = 0;  // a time was picked: the card says until when for a moment, then goes
     std::wstring mutedNote;
+    // Stacks: how many notifications came in a row (this one and the ones folded behind it).
+    int burst = 1;
+    float badgeWidth = 0;    // the count ("+3") in the top right corner, 0 without one
+    bool vanished = false;   // went because its toast left the snapshot (not closed on the card)
+    ULONGLONG foldedAt = 0;  // folded behind a newer card: drawn sinking into that card's stack, then gone
+    std::wstring foldedInto;  // the newer card's id
 };
+
+// How many folded cards peek out behind a stack's top card, and the room they take.
+int StackDepth(const Card& card) {
+    return card.foldedAt ? 0 : std::min(card.burst - 1, kMaxPeeks);
+}
+
+float PeekHeight(const Card& card) {
+    return StackDepth(card) * kPeek;
+}
 
 constexpr ULONGLONG kMutedMs = 1800;
 
@@ -2206,6 +2495,7 @@ IDWriteTextFormat* g_buttonFormat = nullptr;  // centered, one line
 IDWriteTextFormat* g_iconFormat = nullptr;    // Segoe Fluent Icons (MDL2 Assets on older systems), centered
 IDWriteTextFormat* g_bigIconFormat = nullptr; // the same, avatar-sized
 IDWriteTextFormat* g_fieldFormat = nullptr;   // reply box: left, vertically centered, one line
+IDWriteTextFormat* g_badgeFormat = nullptr;   // a stack's count ("+3"): small, right-aligned, one line
 ID2D1DCRenderTarget* g_target = nullptr;
 HDC g_memDC = nullptr;
 HBITMAP g_bitmap = nullptr;
@@ -2300,10 +2590,54 @@ void ReleaseCard(Card& card) {
     }
 }
 
+// Apps' Start menu icons by "shell:AppsFolder\<id>|<pixels>" (null when the shell has none), so a stack of cards
+// from one app asks the shell once. Card thread; released with the other resources.
+std::vector<std::pair<std::wstring, IWICBitmap*>> g_iconCache;
+
+// An app's icon as the Start menu shows it (see SetAppIcon), at the avatar's size in screen pixels.
+ID2D1Bitmap* LoadShellIcon(const std::wstring& path) {
+    UINT side = (UINT)(kAvatar * Scale() + 1);
+    std::wstring key = path + L"|" + std::to_wstring(side);
+    auto cached = std::find_if(g_iconCache.begin(), g_iconCache.end(), [&](const auto& c) { return c.first == key; });
+    IWICBitmap* source = cached != g_iconCache.end() ? cached->second : nullptr;
+    if (cached == g_iconCache.end()) {
+        IShellItemImageFactory* factory = nullptr;
+        HBITMAP hbitmap = nullptr;
+        if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&factory)))) {
+            if (FAILED(factory->GetImage(SIZE{(LONG)side, (LONG)side}, SIIGBF_ICONONLY, &hbitmap))) {
+                hbitmap = nullptr;
+            }
+            factory->Release();
+        }
+        if (hbitmap) {
+            g_wic->CreateBitmapFromHBITMAP(hbitmap, nullptr, WICBitmapUseAlpha, &source);
+            DeleteObject(hbitmap);
+        }
+        if (!source) {
+            Log(L"No Start menu icon: %s", path.c_str());
+        }
+        g_iconCache.push_back({key, source});
+    }
+    ID2D1Bitmap* bitmap = nullptr;
+    IWICFormatConverter* converter = nullptr;
+    if (source && SUCCEEDED(g_wic->CreateFormatConverter(&converter)) &&
+        SUCCEEDED(converter->Initialize(source, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0,
+                                        WICBitmapPaletteTypeMedianCut))) {
+        g_target->CreateBitmapFromWicBitmap(converter, nullptr, &bitmap);
+    }
+    if (converter) {
+        converter->Release();
+    }
+    return bitmap;
+}
+
 // Decodes an image file into a bitmap for the render target (premultiplied BGRA, as Direct2D wants it).
 ID2D1Bitmap* LoadBitmap(const std::wstring& path) {
     if (path.empty() || !g_wic) {
         return nullptr;
+    }
+    if (path.rfind(kShellAppIcon, 0) == 0) {
+        return LoadShellIcon(path);
     }
     ID2D1Bitmap* bitmap = nullptr;
     IWICBitmapDecoder* decoder = nullptr;
@@ -2396,7 +2730,22 @@ void LayoutCard(Card& card) {
     if (g_settings.appName && !card.info.app.empty() && title != card.info.app) {
         title = card.info.app + L" · " + title;
     }
-    g_dwrite->CreateTextLayout(title.c_str(), (UINT32)title.size(), g_titleFormat, textWidth, kLine, &card.title);
+    // A stack's count ("+3") sits in the top right corner, at the end of the sender's line, which gets shorter
+    // (with "…") to leave it room.
+    card.badgeWidth = 0;
+    if (card.burst > 1 && g_badgeFormat) {
+        std::wstring badge = L"+" + std::to_wstring(card.burst - 1);
+        IDWriteTextLayout* layout = nullptr;
+        if (SUCCEEDED(g_dwrite->CreateTextLayout(badge.c_str(), (UINT32)badge.size(), g_badgeFormat, 1000, kLine,
+                                                 &layout))) {
+            DWRITE_TEXT_METRICS m{};
+            layout->GetMetrics(&m);
+            card.badgeWidth = std::ceil(m.width) + 1;
+            layout->Release();
+        }
+    }
+    float titleWidth = std::max(textWidth - (card.badgeWidth ? card.badgeWidth + kBadgeGap : 0), kLine);
+    g_dwrite->CreateTextLayout(title.c_str(), (UINT32)title.size(), g_titleFormat, titleWidth, kLine, &card.title);
     std::vector<MarkRange> ranges;
     std::wstring text = g_settings.markdown ? StripMarkdown(card.info.text, ranges) : card.info.text;
     // Keep one-letter words and numbers with the next word ("za 1 h", "w domu"): a no-break space after them.
@@ -2565,6 +2914,57 @@ bool CopyText(HWND hwnd, const std::wstring& text) {
     return ok;
 }
 
+// Notification cooldown, as on Android: an app's first notification sounds at full volume, the ones that follow it
+// within a minute at half, then a quarter, then not at all, until the app has been quiet for a minute. Every new card
+// counts (also those that come together and share one sound). Reminders, alarms and calls are never quieted.
+struct Cooldown {
+    std::wstring app;
+    ULONGLONG lastAt;
+    int count;
+};
+std::vector<Cooldown> g_cooldowns;  // card thread
+constexpr ULONGLONG kCooldownMs = 60 * 1000;
+constexpr float kCooldownVolumes[] = {1.0f, 0.5f, 0.25f};  // then silent
+
+float CooldownVolume(const Card& card, ULONGLONG now) {
+    if (!g_settings.soundCooldown || card.waitsForUser) {
+        return 1;
+    }
+    std::erase_if(g_cooldowns, [&](const Cooldown& c) { return now - c.lastAt > kCooldownMs; });
+    auto it = std::find_if(g_cooldowns.begin(), g_cooldowns.end(),
+                           [&](const Cooldown& c) { return _wcsicmp(c.app.c_str(), card.info.app.c_str()) == 0; });
+    if (it == g_cooldowns.end()) {
+        g_cooldowns.push_back({card.info.app, now, 0});
+        it = g_cooldowns.end() - 1;
+    }
+    int step = it->count++;
+    it->lastAt = now;
+    constexpr int steps = (int)(sizeof(kCooldownVolumes) / sizeof(kCooldownVolumes[0]));
+    return step < steps ? kCooldownVolumes[step] : 0.0f;
+}
+
+// The card a new one stacks onto: the newest card of the same app (of any app with "From any app") if it came within
+// the stacking time and still shows, or went just now because the app replaced its toast (Discord updates a toast in
+// place for messages sent in a row). Like a phone's banner, the newest message takes the place and the timer starts
+// over. Reminders, alarms and calls never stack; a card being typed into, with its mute list open or with a code to
+// copy keeps its place, and the new card starts a stack of its own.
+Card* StackFront(const Card& card, ULONGLONG now) {
+    if (!g_settings.stackMode || card.waitsForUser) {
+        return nullptr;
+    }
+    for (auto it = g_cards.rbegin(); it != g_cards.rend(); ++it) {
+        Card& c = *it;
+        bool showing = !c.goneAt || (c.vanished && now - c.goneAt < kVanishedMs);
+        if (c.foldedAt || !showing || c.waitsForUser ||
+            (g_settings.stackMode == 1 && _wcsicmp(c.info.app.c_str(), card.info.app.c_str()) != 0)) {
+            continue;
+        }
+        bool busy = c.info.inputFocused || c.muteOpen || c.mutedAt || c.copiedAt || !c.code.empty();
+        return now - c.shownAt <= g_settings.stackWindowMs && !busy ? &c : nullptr;
+    }
+    return nullptr;
+}
+
 void ApplySnapshot() {
     std::vector<ToastInfo> snapshot;
     {
@@ -2579,6 +2979,7 @@ void ApplySnapshot() {
                     std::any_of(snapshot.begin(), snapshot.end(), [&](const ToastInfo& t) { return t.id == card.info.id; });
         if (!live && !card.goneAt) {
             card.goneAt = now;
+            card.vanished = true;
         }
     }
     // Toasts that get no card (muted apps, cards pushed out by "Most cards at once") are remembered while the
@@ -2586,7 +2987,7 @@ void ApplySnapshot() {
     std::erase_if(g_skipped, [&](const std::wstring& id) {
         return std::none_of(snapshot.begin(), snapshot.end(), [&](const ToastInfo& t) { return t.id == id; });
     });
-    bool played = false;
+    std::vector<std::pair<const ToastInfo*, float>> sounds;  // new cards' toasts and their cooldown volume
     for (auto& info : snapshot) {
         bool have = std::any_of(g_cards.begin(), g_cards.end(), [&](const Card& c) { return c.info.id == info.id; });
         if (have || std::find(g_skipped.begin(), g_skipped.end(), info.id) != g_skipped.end()) {
@@ -2625,10 +3026,27 @@ void ApplySnapshot() {
         card.waitsForUser = card.info.priority;
         card.info.priority = card.info.priority && g_settings.highlightPriority;  // drawn with the outline
         card.shownAt = now;
+        if (Card* front = StackFront(card, now)) {
+            // The older card folds behind the new one (it stays in the notification center, and the banner may
+            // still list it: no card of its own again).
+            card.burst = front->burst + 1;
+            if (!front->goneAt) {
+                g_skipped.push_back(front->info.id);
+            }
+            front->goneAt = now;  // removed once it has sunk in (also one whose toast the app just replaced)
+            front->foldedAt = now;
+            front->foldedInto = card.info.id;
+            Log(L"Stacked %s: %d in a row", card.info.app.c_str(), card.burst);
+        }
         LayoutCard(card);
         g_cards.push_back(card);
-        if (!played && g_settings.soundMode == 0) {
-            played = PlayCardSound(info, g_settings.soundFile);  // one sound for cards that come together
+        sounds.push_back({&info, CooldownVolume(card, now)});  // every new card counts, sounded or not
+    }
+    // One sound for cards that come together: the loudest the cooldown allows (a silent toast's turns to the next).
+    std::stable_sort(sounds.begin(), sounds.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    for (auto& [info, volume] : sounds) {
+        if (g_settings.soundMode != 0 || PlayCardSound(*info, g_settings.soundFile, volume) || volume <= 0) {
+            break;
         }
     }
     // Over the limit, the oldest cards still showing fade out. Not reminders, alarms and calls: their banner is hidden
@@ -2717,8 +3135,10 @@ void DrawCard(Card& card, int index, float x, float alpha) {
             g_target->FillRoundedRectangle(&square, brush);
         }
     };
+    // An app's own icon is drawn whole in the avatar's place (as a phone shows app icons), not cropped to its shape.
+    bool wholeIcon = card.showAvatar && card.avatar && card.info.imageIsIcon;
     ID2D1BitmapBrush* avatarBrush = nullptr;
-    if (card.showAvatar && card.avatar) {
+    if (card.showAvatar && card.avatar && !wholeIcon) {
         D2D1_SIZE_F size = card.avatar->GetSize();
         float fit = kAvatar / std::min(size.width, size.height);
         D2D1_BITMAP_BRUSH_PROPERTIES brushProps{D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP,
@@ -2728,7 +3148,13 @@ void DrawCard(Card& card, int index, float x, float alpha) {
                                                                               cy - size.height * fit / 2)};
         g_target->CreateBitmapBrush(card.avatar, &brushProps, &common, &avatarBrush);
     }
-    if (avatarBrush) {
+    if (wholeIcon) {
+        D2D1_SIZE_F size = card.avatar->GetSize();
+        float fit = kAvatar / std::max({size.width, size.height, 1.0f});
+        float w = size.width * fit, h = size.height * fit;
+        D2D1_RECT_F dest{cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2};
+        g_target->DrawBitmap(card.avatar, &dest, alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, nullptr);
+    } else if (avatarBrush) {
         fillAvatar(avatarBrush);
         avatarBrush->Release();
     } else if (card.showAvatar) {
@@ -2753,6 +3179,13 @@ void DrawCard(Card& card, int index, float x, float alpha) {
             g_target->DrawTextLayout(D2D1_POINT_2F{textLeft, textTop}, card.title, ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         ink->Release();
+    }
+    // A stack's count: small, dim text in the top right corner, on the sender's line (like a chat app's time). The
+    // close button takes its place on hover.
+    if (card.badgeWidth && !hovered) {
+        D2D1_RECT_F box{rect.right - kCardPadX - card.badgeWidth - kBadgeGap, textTop, rect.right - kCardPadX,
+                        textTop + kLine};
+        DrawString(L"+" + std::to_wstring(card.burst - 1), g_badgeFormat, box, theme.ink, 0.55f * alpha);
     }
     if (ID2D1SolidColorBrush* ink = Brush(theme.ink, 0.8f * alpha)) {
         if (card.text) {
@@ -2869,6 +3302,59 @@ void DrawCard(Card& card, int index, float x, float alpha) {
     }
 }
 
+// Behind a stack's top card: the edges of the cards folded under it, on the side away from the screen edge, each a bit
+// narrower and darker, and a card that was just folded sinking into them. The edges that already showed behind the
+// replaced card stay; a new one fades in with the card. Returns whether this is still animating.
+bool DrawStackBehind(const Card& front, ULONGLONG now, bool playful) {
+    int depth = StackDepth(front);
+    if (!depth) {
+        return false;
+    }
+    const Theme& theme = g_theme;
+    float cardWidth = g_settings.width - 2 * kPad;
+    float out = front.goneAt ? 1 - Progress(now - front.goneAt, OutMs()) : 1.0f;
+    float inT = Progress(now - front.shownAt, playful ? g_settings.popInMs : g_settings.inMs);
+    float in = EaseOut(inT);
+    int before = std::min(front.burst - 2, kMaxPeeks);
+    bool animating = inT < 1;
+    float tall = std::min(front.height, 2 * g_settings.radius + 2 * kMaxPeeks * kPeek);
+    // Only the strip outside the top card: with see-through cards the edges mustn't show through it.
+    float frontEdge = g_settings.top ? front.top + front.height : front.top;
+    float stripEnd = frontEdge + (depth * kPeek + 4) * (g_settings.top ? 1 : -1);
+    D2D1_RECT_F strip{0, std::min(frontEdge, stripEnd) - (g_settings.top ? 0.5f : 0.0f), g_settings.width,
+                      std::max(frontEdge, stripEnd) + (g_settings.top ? 0.0f : 0.5f)};
+    g_target->PushAxisAlignedClip(&strip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    for (int k = depth; k >= 1; k--) {
+        float alpha = out * (k > before ? in : 1.0f);
+        float inset = k * kPeekInset;
+        float outer = g_settings.top ? front.top + front.height + k * kPeek : front.top - k * kPeek;
+        D2D1_RECT_F rect{kPad + inset, g_settings.top ? outer - tall : outer, kPad + cardWidth - inset,
+                         g_settings.top ? outer : outer + tall};
+        FillRounded(Offset(rect, 0, 2), g_settings.radius, 0x000000, 0.12f * g_settings.opacity * alpha);
+        FillRounded(rect, g_settings.radius, Mix(theme.card, theme.fieldHover, 0.45f * k), g_settings.opacity * alpha);
+        StrokeRounded(rect, g_settings.radius, theme.border, theme.borderAlpha * alpha, 1);
+    }
+    g_target->PopAxisAlignedClip();
+    for (size_t j = 0; j < g_cards.size(); j++) {
+        Card& folded = g_cards[j];
+        // Cards that came and folded in the same pass were never seen: they don't sink in.
+        if (!folded.foldedAt || folded.foldedInto != front.info.id || folded.foldedAt == folded.shownAt) {
+            continue;
+        }
+        float t = EaseOut(Progress(now - folded.foldedAt, OutMs()));
+        animating |= t < 1;
+        // Lined up with the top card on the screen edge's side, it shrinks to the first edge's width and sinks into it.
+        folded.top = g_settings.top ? front.top : front.top + front.height - folded.height;
+        float s = 1 - t * 2 * kPeekInset / cardWidth;
+        D2D1_POINT_2F origin{kPad + cardWidth / 2, g_settings.top ? folded.top + folded.height : folded.top};
+        float sink = t * kPeek * (g_settings.top ? 1 : -1);
+        g_target->SetTransform(D2D1::Matrix3x2F::Scale(s, s, origin) * D2D1::Matrix3x2F::Translation(0, sink));
+        DrawCard(folded, (int)j, kPad, (1 - t) * out);
+        g_target->SetTransform(D2D1::Matrix3x2F::Identity());
+    }
+    return animating;
+}
+
 // Returns whether anything is still animating.
 bool Render() {
     ULONGLONG now = NowMs();
@@ -2901,9 +3387,13 @@ bool Render() {
 
     float scale = Scale();
     bool playful = Playful();
+    // A stack takes the room of its top card plus the edges peeking out behind it; a folded card takes none (it sinks
+    // into the stack of the card that replaced it).
     float layoutHeight = kPad;
     for (auto& card : g_cards) {
-        layoutHeight += card.height + kPad;
+        if (!card.foldedAt) {
+            layoutHeight += card.height + PeekHeight(card) + kPad;
+        }
     }
     // Newest card next to the screen edge: at the bottom in bottom corners, at the top in top corners. Positions are
     // kept as the distance of a card's top from that edge, so a card that changes place (playful style) glides there
@@ -2915,8 +3405,12 @@ bool Render() {
     for (size_t n = 0; n < g_cards.size(); n++) {
         size_t i = g_settings.top ? g_cards.size() - 1 - n : n;
         Card& card = g_cards[i];
+        if (card.foldedAt) {
+            continue;
+        }
+        float footprint = card.height + PeekHeight(card);
         float target = g_settings.top ? y : layoutHeight - y;
-        y += card.height + kPad;
+        y += footprint + kPad;
         float edge = target;
         if (!playful || card.edgeTo < 0) {
             card.edgeFrom = card.edgeTo = target;
@@ -2933,7 +3427,7 @@ bool Render() {
             animating |= t < 1;
         }
         edges[i] = edge;
-        heightDip = std::max(heightDip, g_settings.top ? edge + card.height + kPad : edge + kPad);
+        heightDip = std::max(heightDip, g_settings.top ? edge + footprint + kPad : edge + kPad);
     }
     SIZE size{(LONG)(g_settings.width * scale + 0.5f), (LONG)(heightDip * scale + 0.5f)};
     if (size.cx != g_bitmapSize.cx || size.cy != g_bitmapSize.cy) {
@@ -2957,12 +3451,26 @@ bool Render() {
     float cardWidth = g_settings.width - 2 * kPad;
     for (size_t i = 0; i < g_cards.size(); i++) {
         Card& card = g_cards[i];
-        card.top = g_settings.top ? edges[i] : heightDip - edges[i];
+        if (card.foldedAt) {
+            animating = true;  // drawn sinking into its stack (DrawStackBehind) until it is removed
+            continue;
+        }
+        // In bottom corners the folded cards peek out above the card, so it sits lower in its room.
+        card.top = g_settings.top ? edges[i] : heightDip - edges[i] + PeekHeight(card);
         animating |= card.goneAt || card.copiedAt || card.mutedAt || (card.pressedAt && now - card.pressedAt < g_settings.pressMs);
+        animating |= DrawStackBehind(card, now, playful);
         if (!playful) {
             float in = EaseOut(Progress(now - card.shownAt, g_settings.inMs));
             float alpha = card.goneAt ? 1 - Progress(now - card.goneAt, g_settings.outMs) : 1.0f;
             animating |= in < 1;
+            if (g_settings.center) {
+                // Middle of the screen: slide in from the top or bottom edge instead of the side.
+                float drop = (1 - in) * (g_settings.top ? card.top + card.height : heightDip - card.top);
+                g_target->SetTransform(D2D1::Matrix3x2F::Translation(0, g_settings.top ? -drop : drop));
+                DrawCard(card, (int)i, kPad, alpha);
+                g_target->SetTransform(D2D1::Matrix3x2F::Identity());
+                continue;
+            }
             float slide = (1 - in) * cardWidth * 1.1f;
             DrawCard(card, (int)i, kPad + (g_settings.left ? -slide : slide), alpha);
             continue;
@@ -2981,10 +3489,13 @@ bool Render() {
             turn = Keyframes(in, {{0, 8}, {0.6f, -1.5f}, {1, 0}});
             alpha = Keyframes(in, {{0, 0}, {0.6f, 1}, {1, 1}});
         }
-        if (g_settings.left != g_settings.top) {
+        if (g_settings.center) {
+            turn = 0;  // grows straight out of the middle of the edge
+        } else if (g_settings.left != g_settings.top) {
             turn = -turn;  // tilt away from the screen corner on either side
         }
-        D2D1_POINT_2F origin{g_settings.left ? kPad : kPad + cardWidth, g_settings.top ? card.top : card.top + card.height};
+        float originX = g_settings.center ? kPad + cardWidth / 2 : g_settings.left ? kPad : kPad + cardWidth;
+        D2D1_POINT_2F origin{originX, g_settings.top ? card.top : card.top + card.height};
         g_target->SetTransform(D2D1::Matrix3x2F::Scale(pop, pop, origin) * D2D1::Matrix3x2F::Rotation(turn, origin));
         DrawCard(card, (int)i, kPad, std::clamp(alpha, 0.0f, 1.0f));
         g_target->SetTransform(D2D1::Matrix3x2F::Identity());
@@ -2993,7 +3504,9 @@ bool Render() {
 
     RECT work = WorkArea();
     LONG margin = (LONG)(g_settings.margin * Scale() / g_settings.zoom + 0.5f);  // screen pixels, not zoomed
-    POINT dst{g_settings.left ? work.left + margin : work.right - size.cx - margin,
+    POINT dst{g_settings.center ? work.left + (work.right - work.left - size.cx) / 2
+              : g_settings.left ? work.left + margin
+                                : work.right - size.cx - margin,
               g_settings.top ? work.top + margin : work.bottom - size.cy - margin};
     POINT src{0, 0};
     BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
@@ -3185,6 +3698,20 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_APP_CENTER:
             SetWindowTextW(hwnd, wParam ? kCenterTitle : kCardTitle);
             return 0;
+        case WM_POWERBROADCAST:
+            if (wParam == PBT_POWERSETTINGCHANGE) {
+                auto setting = (const POWERBROADCAST_SETTING*)lParam;
+                if (IsEqualGUID(setting->PowerSetting, kDisplayState) && setting->DataLength >= sizeof(DWORD)) {
+                    bool off = *(const DWORD*)setting->Data == 0;  // 1 on, 2 dimmed
+                    if (g_displayOff != off) {
+                        Log(L"Screen %s", off ? L"off" : L"on");
+                    }
+                    g_displayOff = off;
+                    g_screenOff = off && g_settings.holdScreenOff;
+                    SetEvent(g_wakeEvent);
+                }
+            }
+            return TRUE;
         case WM_APP_REHOOK:
             if (g_eventHook) {
                 UnhookWinEvent(g_eventHook);
@@ -3195,6 +3722,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_APP_SETTINGS:
             // Size, lines, colors and avatars change the cards already shown.
             LoadSettings();
+            g_screenOff = g_displayOff && g_settings.holdScreenOff;
             g_theme = CurrentTheme();
             for (auto& card : g_cards) {
                 card.showAvatar = g_settings.showAvatars && RuleFor(card.info.app).avatar;
@@ -3337,6 +3865,12 @@ bool CreateResources() {
     format(DWRITE_FONT_WEIGHT_SEMI_BOLD, 17, &g_letterFormat);
     format(DWRITE_FONT_WEIGHT_SEMI_BOLD, kFontSize, &g_buttonFormat);
     format(DWRITE_FONT_WEIGHT_NORMAL, kFontSize, &g_fieldFormat);
+    format(DWRITE_FONT_WEIGHT_NORMAL, kBadgeFontSize, &g_badgeFormat);  // without it stacks just show no count
+    if (g_badgeFormat) {
+        g_badgeFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        g_badgeFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+        g_badgeFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
     if (!g_titleFormat || !g_textFormat || !g_letterFormat || !g_buttonFormat || !g_fieldFormat) {
         return false;
     }
@@ -3404,13 +3938,19 @@ void ReleaseResources() {
         ReleaseCard(card);
     }
     g_cards.clear();
+    for (auto& [key, icon] : g_iconCache) {
+        if (icon) {
+            icon->Release();
+        }
+    }
+    g_iconCache.clear();
     if (g_bitmap) {
         DeleteObject(g_bitmap);
     }
     if (g_memDC) {
         DeleteDC(g_memDC);
     }
-    for (IUnknown* object : std::initializer_list<IUnknown*>{g_target, g_iconFormat, g_bigIconFormat, g_fieldFormat, g_buttonFormat, g_letterFormat,
+    for (IUnknown* object : std::initializer_list<IUnknown*>{g_target, g_badgeFormat, g_iconFormat, g_bigIconFormat, g_fieldFormat, g_buttonFormat, g_letterFormat,
                                                              g_textFormat, g_titleFormat, g_dwrite, g_wic, g_d2d}) {
         if (object) {
             object->Release();
@@ -3445,6 +3985,10 @@ DWORD WINAPI UiThread(LPVOID) {
         Log(L"Card window %p (error %lu)", g_window.load(), g_window ? 0 : GetLastError());
         // Out-of-context window events arrive through this thread's message loop.
         g_eventHook = HookBannerEvents();
+        // Tells when the screen goes off and on (and its state now, right away).
+        HPOWERNOTIFY power = g_window ? RegisterPowerSettingNotification(g_window, &kDisplayState,
+                                                                         DEVICE_NOTIFY_WINDOW_HANDLE)
+                                      : nullptr;
         // Waiting on the stop event directly: a WM_QUIT posted before this thread had a message queue would be lost.
         // While animating it doesn't wait: after the messages, DwmFlush waits for the next screen refresh and a frame
         // is drawn, so animations run at the monitor's rate (60, 144 Hz...) instead of a ~64 Hz timer.
@@ -3469,9 +4013,15 @@ DWORD WINAPI UiThread(LPVOID) {
             UnhookWinEvent(g_eventHook);
             g_eventHook = nullptr;
         }
+        if (power) {
+            UnregisterPowerSettingNotification(power);
+        }
         HWND window = g_window.exchange(nullptr);
         DestroyWindow(window);
         UnregisterClassW(kWindowClass, wc.hInstance);
+    }
+    if (!g_softSound.empty()) {
+        PlaySoundW(nullptr, nullptr, 0);  // stop a quieter sound before g_softSound is freed
     }
     ReleaseResources();
     CoUninitialize();
